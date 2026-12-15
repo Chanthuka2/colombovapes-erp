@@ -648,39 +648,47 @@ function printReceipt(inv) {
 
 // Bill history (opened from the Invoice screen). Per business, like everything else.
 function billHistory() {
-  modal('Bill history', `<div class="row" style="gap:8px;flex-wrap:wrap"><input type="date" id="bhd" value="${today()}" style="max-width:170px"><div class="search grow" style="min-width:200px">${ic('search')}<input id="bhq" placeholder="Bill no / customer / phone" autocomplete="off"></div></div>
+  modal('Bill history', `<div class="row" style="gap:8px;flex-wrap:wrap"><input type="date" id="bhd" value="${today()}" style="max-width:170px"><label class="row" style="gap:6px;white-space:nowrap"><input type="checkbox" id="bha"> All dates</label><div class="search grow" style="min-width:200px">${ic('search')}<input id="bhq" placeholder="Customer name / phone / bill no" autocomplete="off"></div></div>
     <div class="row" id="bhs" style="margin:10px 0;gap:8px"></div><div id="bhl" class="bhl"></div>`, {
     wide: true,
     onMount(m, close) {
-      let rows = [];
+      let rows = [], allRows = null;
+      const digits = x => String(x || '').replace(/\D/g, '');
       const draw = () => {
-        const q = $('#bhq', m).value.trim().toLowerCase();
-        const list = rows.filter(i => !q || [i.no, i.customerName, i.delivery?.name, i.delivery?.phone, i.delivery?.address].some(x => String(x || '').toLowerCase().includes(q)));
+        const q = $('#bhq', m).value.trim().toLowerCase(), qd = digits(q);
+        const hit = i => {
+          const c = S.cmap[i.customerId] || {};
+          if ([i.no, i.customerName, i.delivery?.name, c.name, i.delivery?.address].some(x => String(x || '').toLowerCase().includes(q))) return true;
+          return qd.length >= 2 && [i.delivery?.phone, i.customerPhone, c.phone].some(x => digits(x).includes(qd));
+        };
+        const list = rows.filter(i => !q || hit(i));
         const ok = list.filter(i => i.status !== 'void');
         $('#bhs', m).innerHTML = `<span class="tag">Bills ${ok.length}</span><span class="tag g">Total ${money(sum(ok, 'total'))}</span>${list.length - ok.length ? `<span class="tag r">Deleted ${list.length - ok.length}</span>` : ''}`;
-        $('#bhl', m).innerHTML = list.map(i => `<button class="bhr" data-id="${esc(i.id)}"><b>${esc(i.no)}</b><span class="grow"><span>${esc(i.delivery?.name || i.customerName || 'Cash')}</span><small class="muted">${fmtDT(i.ts)} · Qty ${qtyf(sum(i.items || [], "qty"))}${i.returned ? ' · returned ' + money(i.returned) : ''}</small></span>${i.status === 'void' ? '<span class="tag r">deleted</span>' : ''}<b class="num">${money(i.total)}</b></button>`).join('') || '<div class="empty">No bills</div>';
+        $('#bhl', m).innerHTML = list.slice(0, 300).map(i => `<button class="bhr" data-id="${esc(i.id)}"><b>${esc(i.no)}</b><span class="grow"><span>${esc(i.delivery?.name || i.customerName || 'Cash')}</span><small class="muted">${esc(i.delivery?.phone || S.cmap[i.customerId]?.phone || '')} ${fmtDT(i.ts)} · Qty ${qtyf(sum(i.items || [], "qty"))}${i.returned ? ' · returned ' + money(i.returned) : ''}</small></span>${i.status === 'void' ? '<span class="tag r">deleted</span>' : ''}<b class="num">${money(i.total)}</b></button>`).join('') || '<div class="empty">No bills</div>';
       };
-      const load = async () => {
-        const d = $('#bhd', m).value || today();
+      const load = async (fresh) => {
+        const all = $('#bha', m).checked; $('#bhd', m).disabled = all;
         $('#bhl', m).innerHTML = '<div class="empty">Loading…</div>';
-        rows = (await S.db.range('invoices', dStart(d), dStart(d) + 86399999)).sort(by('ts', true));
+        if (all) { if (!allRows || fresh === true) allRows = (await S.db.all('invoices')).sort(by('ts', true)); rows = allRows; }
+        else { const d = $('#bhd', m).value || today(); rows = (await S.db.range('invoices', dStart(d), dStart(d) + 86399999)).sort(by('ts', true)); }
         draw();
       };
-      $('#bhd', m).onchange = load;
+      $('#bhd', m).onchange = () => load();
+      $('#bha', m).onchange = () => load();
       $('#bhq', m).oninput = draw;
       $('#bhq', m).onkeydown = async e => {
         if (e.key !== 'Enter') return;
         const v = $('#bhq', m).value.trim(); if (!v) return;
         const hit = rows.find(i => String(i.no).toUpperCase() === v.toUpperCase()) || await findInvoice(v);
-        if (hit) invoiceModal(hit, hit.id); else toast('Bill not found', true);
+        if (hit) invoiceModal(hit, hit.id, () => load(true)); else toast('Bill not found', true);
       };
-      $('#bhl', m).onclick = e => { const b = e.target.closest('[data-id]'); if (!b) return; const i = rows.find(r => r.id === b.dataset.id); if (i) invoiceModal(i, i.id); };
+      $('#bhl', m).onclick = e => { const b = e.target.closest('[data-id]'); if (!b) return; const i = rows.find(r => r.id === b.dataset.id); if (i) invoiceModal(i, i.id, () => load(true)); };
       load();
     }
   });
 }
 
-function invoiceModal(inv, id) {
+function invoiceModal(inv, id, onDel) {
   modal(`Invoice ${esc(inv.no)} ${inv.status === 'void' ? '<span class="tag r">DELETED</span>' : ''}`, `<div class="muted">${fmtDT(inv.ts)} · ${esc(inv.customerName)} · ${esc(inv.byName || inv.by)} · ${esc(inv.priceType)}</div><br>
    ${tableHTML([{ k: 'name', t: 'Item' }, { k: 'qty', t: 'Qty', num: 1 }, { k: 'price', t: 'Price', money: 1 }, { k: 'amt', t: 'Amount', money: 1 }], inv.items.map(l => ({ ...l, amt: l.qty * l.price - num(l.disc) })), { amt: inv.total })}
    <br><div class="row">${Object.entries(inv.pay || {}).filter(([, v]) => v).map(([k, v]) => `<span class="tag">${k}: ${money(v)}</span>`).join('')}${inv.discount ? `<span class="tag a">Disc ${money(inv.discount)}</span>` : ''}${inv.returned ? `<span class="tag r">Returned ${money(inv.returned)}</span>` : ''}</div>
@@ -691,7 +699,7 @@ function invoiceModal(inv, id) {
       $('#rp', m).onclick = () => printReceipt(inv);
       $('#msg', m).onclick = () => { close(); orderMsgModal({ ...inv, id }); };
       const v = $('#void', m);
-      if (v) v.onclick = async () => { if (await deleteInvoice({ ...inv, id })) close(); };
+      if (v) v.onclick = async () => { if (await deleteInvoice({ ...inv, id })) { close(); onDel && onDel(); } };
     }
   });
 }

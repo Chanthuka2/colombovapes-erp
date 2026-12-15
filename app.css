@@ -242,3 +242,8 @@ tfoot td{font-weight:700;background:rgba(255,255,255,.05)}
 .bhr>b:first-child{min-width:62px}
 .bhr .grow{display:flex;flex-direction:column;min-width:0}
 .bhr .grow span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.pwwrap{position:relative;display:block;width:100%}
+.pwwrap input{width:100%;padding-right:42px}
+.pweye{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:32px;height:32px;display:grid;place-items:center;border:0;background:none;color:inherit;opacity:.65;cursor:pointer;border-radius:8px}
+.pweye:hover{opacity:1;background:rgba(255,255,255,.08)}

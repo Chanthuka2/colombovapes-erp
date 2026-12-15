@@ -76,6 +76,19 @@ const bizList = () => S.businesses.length ? S.businesses : [{ id: 'main', name: 
 const curBiz = () => bizList().find(b => b.id === S.biz) || bizList()[0];
 
 // ---------------------------------------------------------------- UI helpers
+const EYE_ON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.9 17.9A10.9 10.9 0 0 1 12 19C5 19 1 12 1 12a18.5 18.5 0 0 1 5.1-5.9M9.9 5.1A10.4 10.4 0 0 1 12 5c7 0 11 7 11 7a18.5 18.5 0 0 1-2.2 3.2M1 1l22 22"/></svg>';
+function addEyes() {
+  document.querySelectorAll('input[type=password]:not([data-eye])').forEach(i => {
+    i.dataset.eye = 1;
+    const w = document.createElement('span'); w.className = 'pwwrap';
+    i.parentNode.insertBefore(w, i); w.appendChild(i);
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'pweye'; b.tabIndex = -1; b.title = 'Show / hide password'; b.innerHTML = EYE_ON;
+    b.onclick = () => { const hidden = i.type === 'password'; i.type = hidden ? 'text' : 'password'; b.innerHTML = hidden ? EYE_OFF : EYE_ON; };
+    w.appendChild(b);
+  });
+}
+new MutationObserver(addEyes).observe(document.body, { childList: true, subtree: true });
 function toast(msg, err) {
   const t = document.createElement('div');
   t.className = 'toast panel' + (err ? ' err' : ''); t.style.padding = '12px 16px'; t.textContent = msg;
@@ -159,9 +172,10 @@ function startWatchers() {
   let ready = { emp: !!cMe, meta: !!cMe };
   const go = () => { if (ready.emp && ready.meta && !S._started) { S._started = true; afterLogin(); } };
   setTimeout(go, 0);
-  unsubs.push(S.db.watch('employees', (list, m = {}) => {
-    S.employees = list.sort(by('name'));
-    const me = list.find(e => e.id === S.user.username) || null;
+  let empAll = false;
+  unsubs.push(S.db.watchDoc('employees', S.user.username, (me, m = {}) => {
+    if (me && me.role === 'admin' && !empAll) { empAll = true; unsubs.push(S.db.watch('employees', list => { S.employees = list.sort(by('name')); })); }
+    if (!empAll) S.employees = me ? [me] : [];
     // a brand-new device first sees an empty cache; wait for the server copy
     if (!me && m.fromCache && navigator.onLine && !cMe) return;
     if (me) { S.me = me; try { localStorage.setItem('cv_me_' + S.user.username, JSON.stringify(me)); } catch (e) {} }
@@ -211,6 +225,17 @@ function bizPicker() {
   });
 }
 
+async function downloadBackup() {
+  const cols = ['products', 'customers', 'suppliers', 'employees', 'invoices', 'returns', 'grns', 'payments', 'expenses', 'adjustments', 'stockMoves', 'attendance', 'meta'];
+  const out = {}; for (const c of cols) out[c] = await S.db.all(c);
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(out)], { type: 'application/json' }));
+  a.download = `${shop().name.replace(/[^A-Za-z0-9]+/g, '-')}-backup-${today()}.json`; a.click();
+  localStorage.setItem('cv_lastbk_' + S.biz, today());
+}
+function backupReminder() {
+  if (!isAdmin() || S.db.mode === 'demo' || localStorage.getItem('cv_lastbk_' + S.biz) === today()) return;
+  setTimeout(async () => { if (await confirmBox(`Download today's backup of <b>${esc(shop().name)}</b>? It takes a few seconds.`, 'Download')) downloadBackup(); else localStorage.setItem('cv_lastbk_' + S.biz, today()); }, 4000);
+}
 async function afterLogin() {
   // First login ever: make this user the admin.
   if (!S.me && S.user.username === 'admin') {
@@ -226,6 +251,7 @@ async function afterLogin() {
   renderShell();
   window.addEventListener('hashchange', () => { $$('.modal-bg').forEach(m => m.remove()); route(); }); // never leave a popup over a new page
   route();
+  backupReminder();
 }
 
 // ---------------------------------------------------------------- login
@@ -545,6 +571,12 @@ function payModal(done) {
       $('[data-x2]', m).onclick = close;
       $('#go', m).onclick = async () => {
         const { f, ch } = calc(); $('#go', m).disabled = true;
+        const short = S.cart.filter(l => num(S.pmap[l.code]?.stock) < l.qty);
+        if (short.length) {
+          const txt = short.map(l => `${esc(l.name)}: stock ${qtyf(S.pmap[l.code]?.stock)}, bill ${qtyf(l.qty)}`).join('<br>');
+          if (!isAdmin()) { $('#go', m).disabled = false; return toast('Not enough stock: ' + short.map(l => `${l.name} (${qtyf(S.pmap[l.code]?.stock)} left)`).join(', '), true); }
+          if (!(await confirmBox(`Not enough stock for:<br>${txt}<br><br>Sell anyway?`, 'Sell anyway'))) { $('#go', m).disabled = false; return; }
+        }
         const pay = Object.fromEntries(methods.map(k => [k, r2(num(f[k]))]));
         if (pay.credit && cus && num(cus.creditLimit) > 0 && num(cus.balance) + pay.credit > num(cus.creditLimit)) {
           $('#go', m).disabled = false;
@@ -707,12 +739,18 @@ function invoiceModal(inv, id, onDel) {
 // credit given on the bill is removed from the customer. The record is kept as "deleted" for audit.
 async function deleteInvoice(inv, reason) {
   if (inv.status === 'void') { toast('This bill is already deleted', true); return false; }
-  if (num(inv.returned) > 0) { toast('Some items on this bill were already returned. Use item return for the rest.', true); return false; }
-  const list = inv.items.map(l => `${esc(l.name)} × ${qtyf(l.qty)}`).join('<br>');
-  if (!(await confirmBox(`Delete bill <b>${esc(inv.no)}</b> (Rs ${money(inv.total)})?<br><br>These items will be added back to stock:<br>${list || '—'}`, 'Delete bill'))) return false;
+  // items already returned went back to stock then, so only the rest goes back now
+  const rets = num(inv.returned) > 0 ? (await S.db.where('returns', 'invoiceId', inv.id)).filter(r => r.status !== 'void') : [];
+  const back = {}; rets.forEach(r => (r.items || []).forEach(l => { back[l.code] = (back[l.code] || 0) + num(l.qty); }));
+  const lines = inv.items.map(l => { const t = Math.min(num(l.qty), back[l.code] || 0); back[l.code] = (back[l.code] || 0) - t; return { ...l, restore: num(l.qty) - t }; });
+  const creditRet = sum(rets.filter(r => r.method === 'credit'), 'total');
+  const list = lines.filter(l => l.restore > 0).map(l => `${esc(l.name)} × ${qtyf(l.restore)}`).join('<br>');
+  if (!(await confirmBox(`Delete bill <b>${esc(inv.no)}</b> (Rs ${money(inv.total)})?<br><br>${list ? 'These items will be added back to stock:<br>' + list : 'No items to add back (all were returned).'}${rets.length ? `<br><br><small>${rets.length} return(s) on this bill will be cancelled too.</small>` : ''}`, 'Delete bill'))) return false;
   const ops = [{ op: 'update', col: 'invoices', id: inv.id, data: { status: 'void', voidBy: S.me.username, voidTs: Date.now(), voidReason: reason || '' } }];
-  for (const l of inv.items) { const p = S.pmap[l.code]; if (!p) continue; ops.push({ op: 'update', col: 'products', id: l.code, data: { stock: INC(l.qty) } }); ops.push(move(p, l.qty, 'bill deleted', inv.no)); }
-  if (inv.pay?.credit && inv.customerId) ops.push({ op: 'update', col: 'customers', id: inv.customerId, data: { balance: INC(-inv.pay.credit) } });
+  rets.forEach(r => ops.push({ op: 'update', col: 'returns', id: r.id, data: { status: 'void', voidBy: S.me.username, voidTs: Date.now() } }));
+  for (const l of lines) { const p = S.pmap[l.code]; if (!p || l.restore <= 0) continue; ops.push({ op: 'update', col: 'products', id: l.code, data: { stock: INC(l.restore) } }); ops.push(move(p, l.restore, 'bill deleted', inv.no)); }
+  const credit = num(inv.pay?.credit) - creditRet;
+  if (inv.customerId && credit) ops.push({ op: 'update', col: 'customers', id: inv.customerId, data: { balance: INC(-credit) } });
   return commit(ops, `Bill ${inv.no} deleted — items added back to stock`);
 }
 async function findInvoice(no) {
@@ -808,7 +846,7 @@ VIEWS.returns = {
       lines = lines.filter(l => l.qty > 0); if (!lines.length) return toast('No items to return', true);
       const method = $('#rm', el).value, total = r2(sum(lines, l => l.qty * l.price));
       if (method === 'credit' && !inv?.customerId) return toast('A customer is required for a credit return', true);
-      const no = 'R' + (device().code || 'A') + Date.now().toString().slice(-6);
+      const no = 'R' + (device().code || 'A') + Date.now().toString().slice(-6) + Math.floor(10 + Math.random() * 90);
       const rec = { no, ts: Date.now(), day: today(), invoiceNo: inv?.no || '', invoiceId: invId, customerId: inv?.customerId || '', customerName: inv?.customerName || 'Cash', items: lines.map(({ code, name, qty, price }) => ({ code, name, qty, price, cost: num(S.pmap[code]?.cost) })), total, cost: r2(sum(lines, l => l.qty * num(S.pmap[l.code]?.cost))), method, reason: $('#rr', el).value, by: S.me.username };
       const ops = [{ op: 'set', col: 'returns', id: S.db.newId('returns'), data: rec }];
       for (const l of lines) { ops.push({ op: 'update', col: 'products', id: l.code, data: { stock: INC(l.qty) } }); ops.push(move(S.pmap[l.code], l.qty, 'return', no)); }
@@ -902,7 +940,7 @@ VIEWS.stock = {
   html: () => `<div class="row" style="margin-bottom:12px"><div class="search grow" style="min-width:220px">${ic('search')}<input id="q" placeholder="Search…"></div>
     <select id="cat" style="width:180px"><option value="">All categories</option>${cats().map(c => opt(c, c)).join('')}</select>
     <select id="flt" style="width:150px"><option value="in">In stock</option><option value="all">All</option><option value="low">Low stock</option><option value="zero">Out of stock</option></select>
-    <button class="btn p" id="spdf">${ic('download')}Stock PDF</button><button class="btn" id="csv">${ic('download')}Excel</button><button class="btn" id="pr">${ic('print')}Print</button>
+    ${bizList().length > 1 ? `<button class="btn" id="allsh">All shops</button>` : ''}<button class="btn p" id="spdf">${ic('download')}Stock PDF</button><button class="btn" id="csv">${ic('download')}Excel</button><button class="btn" id="pr">${ic('print')}Print</button>
     ${isAdmin() ? `<a class="btn p" href="#/grn">${ic('plus')}Add stock (GRN)</a>` : ''}</div>
     <div class="grid g4" id="sts" style="margin-bottom:12px"></div>
     <div class="panel"><div class="tbl-wrap" id="tb"></div></div>`,
@@ -927,6 +965,7 @@ VIEWS.stock = {
     $('#cat', el).onchange = e => { st.cat = e.target.value; draw(); };
     $('#flt', el).onchange = e => { st.flt = e.target.value; draw(); };
     $('#spdf', el).onclick = stockPdfModal;
+    const as = $('#allsh', el); if (as) as.onclick = stockAllShops;
     $('#csv', el).onclick = () => downloadCSV('stock-' + today(), cols, rows());
     $('#pr', el).onclick = () => { const r = rows(); printTable('Stock', `${st.cat || 'All categories'} · ${today()}`, cols, r, { stock: sum(r, 'stock'), costVal: sum(r, 'costVal'), sellVal: sum(r, 'sellVal') }); };
     $('#tb', el).onclick = e => {
@@ -936,6 +975,25 @@ VIEWS.stock = {
     };
   }
 };
+async function stockAllShops() {
+  const shops = bizList();
+  const lists = await Promise.all(shops.map(b => S.db.allOf(b.id, 'products')));
+  const map = {};
+  lists.forEach((l, i) => l.filter(p => p.active !== false).forEach(p => {
+    const r = map[String(p.name).trim().toLowerCase()] = map[String(p.name).trim().toLowerCase()] || { name: p.name, category: p.category, total: 0 };
+    r['s' + i] = (r['s' + i] || 0) + num(p.stock); r.total += num(p.stock);
+  }));
+  const all = Object.values(map).filter(r => r.total !== 0).sort(by('name'));
+  const cols = [{ k: 'name', t: 'Item' }, { k: 'category', t: 'Category' }, ...shops.map((b, i) => ({ k: 's' + i, t: b.name, num: 1 })), { k: 'total', t: 'Total', num: 1 }];
+  modal('Stock — all shops', `<div class="row" style="margin-bottom:10px"><div class="search grow">${ic('search')}<input id="aq" placeholder="Search item"></div><button class="btn" id="apr">${ic('print')}Print</button></div><div class="tbl-wrap" id="at" style="max-height:60vh;overflow:auto"></div>`, {
+    wide: true,
+    onMount(m) {
+      const rows = () => { const q = $('#aq', m).value.trim().toLowerCase(); return all.filter(r => !q || String(r.name).toLowerCase().includes(q)); };
+      const draw = () => { const r = rows(); $('#at', m).innerHTML = tableHTML(cols, r, Object.fromEntries([...shops.map((b, i) => ['s' + i, sum(r, 's' + i)]), ['total', sum(r, 'total')]])); };
+      $('#aq', m).oninput = debounce(draw); $('#apr', m).onclick = () => printTable('Stock - all shops', today(), cols, rows(), null); draw();
+    }
+  });
+}
 function adjustModal(p, sign) {
   modal(`${sign > 0 ? 'Plus (+)' : 'Minus (−)'} stock — ${esc(p.name)}`, `<div class="muted">Current stock: <b>${qtyf(p.stock)}</b></div><br><div class="form"><label class="f">Qty<input name="qty" inputmode="decimal"></label><label class="f">Reason<select name="reason">${(sign > 0 ? ['Found', 'Correction', 'Opening stock'] : ['Damage', 'Expired', 'Lost', 'Own use', 'Free issue', 'Correction']).map(x => opt(x, x)).join('')}</select></label><label class="f full">Note<input name="note"></label></div><div class="acts"><button class="btn p" id="ok">Save</button></div>`, {
     onMount(m, close) {
@@ -1038,7 +1096,7 @@ VIEWS.grn = {
       const sup = S.smap[$('#sup', el).value]; if (!sup) return toast('Select a supplier', true);
       const total = r2(sum(g.lines, l => l.qty * l.cost)), paid = r2(num($('#paid', el).value));
       if (!(await confirmBox(`Process this GRN?<br><b>${esc(sup.name)}</b> · Rs ${money(total)} · paid ${money(paid)}`, 'Process'))) return;
-      const no = 'G' + Date.now().toString().slice(-7);
+      const no = 'G' + Date.now().toString().slice(-7) + Math.floor(10 + Math.random() * 90);
       const ops = [{ op: 'set', col: 'grns', id: S.db.newId('grns'), data: { no, ts: Date.now(), day: today(), supplierId: sup.id, supplierName: sup.name, ref: g.ref, items: g.lines, total, paid, method: $('#pm', el).value, by: S.me.username } }];
       const agg = {};
       for (const l of g.lines) { (agg[l.code] = agg[l.code] || []).push(l); }
@@ -1309,7 +1367,7 @@ function employeeModal(e) {
     ${!isNew && e.id === S.me.id ? `<br><button class="btn" id="cp">Change my password</button>` : ''}
     <div class="acts"><button class="btn p" id="sv">Save</button></div>`, {
     onMount(m, close) {
-      const cp = $('#cp', m); if (cp) cp.onclick = async () => { const pw = prompt('New password (min 6 characters)'); if (pw && pw.length >= 6) { try { await S.db.changePassword(pw); toast('Password changed'); } catch (er) { toast('Please log out, log in again and retry', true); } } };
+      const cp = $('#cp', m); if (cp) cp.onclick = () => modal('Change my password', `<div class="form"><label class="f full">New password (min 6)<input name="pw" type="password" autocomplete="new-password"></label><label class="f full">Repeat password<input name="pw2" type="password" autocomplete="new-password"></label></div><div class="acts"><button class="btn p" id="okpw">Change</button></div>`, { onMount(mm, c2) { $('#okpw', mm).onclick = async () => { const f = formData(mm); if (f.pw.length < 6) return toast('Password must be at least 6 characters', true); if (f.pw !== f.pw2) return toast('Passwords do not match', true); try { await S.db.changePassword(f.pw); toast('Password changed'); c2(); } catch (er) { toast('Please log out, log in again and retry', true); } }; } });
       $('#sv', m).onclick = async () => {
         const f = formData(m), u = (f.username || '').trim().toLowerCase();
         if (!f.name.trim() || !u) return toast('Name and username are required', true);
@@ -1426,6 +1484,7 @@ VIEWS.report = {
     run();
   }
 };
+const retRange = async f => (await S.db.range('returns', f.from, f.to)).filter(r => r.status !== 'void');
 const invRange = async f => (await S.db.range('invoices', f.from, f.to)).filter(i => i.status !== 'void' && (!f.emp || i.by === f.emp));
 const barChart = (labels, vals) => { const mx = Math.max(...vals, 1); return `<div class="bars" style="height:170px">${vals.map((x, i) => `<div class="b" title="${labels[i]}: ${money(x)}"><i style="height:${x / mx * 100}%"></i><span>${labels.length > 16 ? (i % 3 ? '' : labels[i]) : labels[i]}</span></div>`).join('')}</div>`; };
 const RUN = {
@@ -1438,7 +1497,7 @@ const RUN = {
     return { cols, rows, foot, stats: [['Invoices', ok.length], ['Sales', money(foot.total)], ['Cash', money(foot.cash)], ['Avg bill', money(ok.length ? foot.total / ok.length : 0)]] };
   },
   async daily(f) {
-    const inv = await invRange(f), rets = await S.db.range('returns', f.from, f.to), map = {};
+    const inv = await invRange(f), rets = await retRange(f), map = {};
     for (let d = f.fd; d <= f.td; d = addDays(d, 1)) map[d] = { day: d, count: 0, total: 0, cost: 0, profit: 0, cash: 0, other: 0, returns: 0, old: 0 };
     inv.forEach(i => { const m = map[i.day]; if (!m) return; m.count++; m.total += i.total; if (i.imported) m.old++; else { m.cost += num(i.cost); m.profit += num(i.profit); } m.cash += num(i.pay?.cash) - num(i.change); m.other += i.total - (num(i.pay?.cash) - num(i.change)); });
     rets.forEach(r => { const m = map[r.day]; if (m) m.returns += r.total; });
@@ -1457,7 +1516,7 @@ const RUN = {
     return { cols: [{ k: 'code', t: 'ID' }, { k: 'name', t: 'Item' }, { k: 'category', t: 'Category' }, { k: 'qty', t: 'Qty', num: 1 }, { k: 'sales', t: 'Sales', money: 1 }, { k: 'cost', t: 'Cost', money: 1 }, { k: 'profit', t: 'Profit', money: 1 }], rows, foot, stats: [['Items sold', qtyf(foot.qty)], ['Sales', money(foot.sales)], ['Cost', money(foot.cost)], ['Profit', money(foot.profit), 'good']], chart: oldN ? `<span class="muted">${oldN} old ERP bills are not included in this report (no item details).</span>` : '' };
   },
   async pnl(f) {
-    const [inv, rets, exp, adj] = await Promise.all([invRange(f), S.db.range('returns', f.from, f.to), S.db.range('expenses', f.from, f.to), S.db.range('adjustments', f.from, f.to)]);
+    const [inv, rets, exp, adj] = await Promise.all([invRange(f), retRange(f), S.db.range('expenses', f.from, f.to), S.db.range('adjustments', f.from, f.to)]);
     const oldInv = inv.filter(i => i.imported), newInv = inv.filter(i => !i.imported);
     const sales = sum(newInv, 'total'), cogs = sum(newInv, 'cost'), ret = sum(rets, 'total'), retCost = sum(rets, 'cost'), oldSales = sum(oldInv, 'total');
     const loss = -sum(adj.filter(a => a.qty < 0), a => a.qty * num(a.cost)), gain = sum(adj.filter(a => a.qty > 0), a => a.qty * num(a.cost));
@@ -1489,14 +1548,14 @@ const RUN = {
   async adjust(f) { const rows = (await S.db.range('adjustments', f.from, f.to)).map(a => ({ ...a, dt: fmtDT(a.ts), val: a.qty * num(a.cost) })); return { cols: [{ k: 'dt', t: 'Date' }, { k: 'name', t: 'Item' }, { k: 'reason', t: 'Reason' }, { k: 'note', t: 'Note' }, { k: 'before', t: 'Before', num: 1 }, { k: 'qty', t: 'Qty', num: 1 }, { k: 'val', t: 'Value', money: 1 }, { k: 'by', t: 'By' }], rows, foot: { val: sum(rows, 'val') } }; },
   async moves(f) { let rows = await S.db.range('stockMoves', f.from, f.to); if (f.prod) rows = rows.filter(m => m.code === f.prod); rows = rows.map(m => ({ ...m, dt: fmtDT(m.ts), after: num(m.before) + num(m.qty) })); return { cols: [{ k: 'dt', t: 'Date' }, { k: 'name', t: 'Item' }, { k: 'type', t: 'Type' }, { k: 'ref', t: 'Ref' }, { k: 'before', t: 'Before', num: 1 }, { k: 'qty', t: 'Qty', num: 1 }, { k: 'after', t: 'After', num: 1 }, { k: 'by', t: 'By' }], rows }; },
   async reorder(f) { const rows = S.products.filter(p => p.active !== false && num(p.stock) <= num(p.reorder) && (!f.cat || p.category === f.cat)).map(p => ({ ...p, need: Math.max(0, num(p.reorder) * 2 - num(p.stock)) })); return { cols: [{ k: 'code', t: 'ID' }, { k: 'name', t: 'Item' }, { k: 'category', t: 'Category' }, { k: 'lastSupplier', t: 'Last supplier' }, { k: 'stock', t: 'Stock', num: 1 }, { k: 'reorder', t: 'Reorder lvl', num: 1 }, { k: 'need', t: 'Suggest order', num: 1 }], rows }; },
-  async returns(f) { const rows = (await S.db.range('returns', f.from, f.to)).map(r => ({ ...r, dt: fmtDT(r.ts), items_: r.items.map(l => `${l.name} ×${l.qty}`).join(', ') })); return { cols: [{ k: 'no', t: 'Return' }, { k: 'dt', t: 'Date' }, { k: 'invoiceNo', t: 'Invoice' }, { k: 'customerName', t: 'Customer' }, { k: 'items_', t: 'Items' }, { k: 'method', t: 'Refund' }, { k: 'reason', t: 'Reason' }, { k: 'total', t: 'Total', money: 1 }], rows, foot: { total: sum(rows, 'total') } }; },
+  async returns(f) { const rows = (await retRange(f)).map(r => ({ ...r, dt: fmtDT(r.ts), items_: r.items.map(l => `${l.name} ×${l.qty}`).join(', ') })); return { cols: [{ k: 'no', t: 'Return' }, { k: 'dt', t: 'Date' }, { k: 'invoiceNo', t: 'Invoice' }, { k: 'customerName', t: 'Customer' }, { k: 'items_', t: 'Items' }, { k: 'method', t: 'Refund' }, { k: 'reason', t: 'Reason' }, { k: 'total', t: 'Total', money: 1 }], rows, foot: { total: sum(rows, 'total') } }; },
   async stockval(f) {
     const m = {}; S.products.filter(p => !f.cat || p.category === f.cat).forEach(p => { const x = m[p.category] = m[p.category] || { category: p.category, items: 0, qty: 0, cost: 0, sell: 0 }; if (num(p.stock) > 0) { x.items++; x.qty += num(p.stock); x.cost += num(p.stock) * num(p.cost); x.sell += num(p.stock) * num(p.retail); } });
     const rows = Object.values(m).map(x => ({ ...x, margin: x.sell - x.cost })); const foot = Object.fromEntries(['items', 'qty', 'cost', 'sell', 'margin'].map(k => [k, sum(rows, k)]));
     return { cols: [{ k: 'category', t: 'Category' }, { k: 'items', t: 'Items', num: 1 }, { k: 'qty', t: 'Qty', num: 1 }, { k: 'cost', t: 'Cost value', money: 1 }, { k: 'sell', t: 'Selling value', money: 1 }, { k: 'margin', t: 'Expected profit', money: 1 }], rows, foot, stats: [['Cost value', money(foot.cost)], ['Selling value', money(foot.sell)], ['Expected profit', money(foot.margin), 'good'], ['Qty', qtyf(foot.qty)]] };
   },
   async cashbox(f) {
-    const [inv, exp, pays, rets] = await Promise.all([invRange(f), S.db.range('expenses', f.from, f.to), S.db.range('payments', f.from, f.to), S.db.range('returns', f.from, f.to)]);
+    const [inv, exp, pays, rets] = await Promise.all([invRange(f), S.db.range('expenses', f.from, f.to), S.db.range('payments', f.from, f.to), retRange(f)]);
     const map = {}; for (let d = f.fd; d <= f.td; d = addDays(d, 1)) map[d] = { day: d, sales: 0, cusPay: 0, cashIn: 0, exp: 0, supPay: 0, refunds: 0 };
     inv.forEach(i => map[i.day] && (map[i.day].sales += num(i.pay?.cash) - num(i.change)));
     pays.filter(p => p.method === 'cash').forEach(p => { const m = map[p.day]; if (!m) return; if (p.party === 'customer') m.cusPay += p.amount; else m.supPay += p.amount; });
@@ -1543,11 +1602,7 @@ VIEWS.settings = {
     $('#addbiz', el).onclick = () => bizForm(null, id => setTimeout(() => confirmBox('Business added. Switch to it now?', 'Switch').then(y => y && switchBusiness(id)), 300));
     $('#bzl', el).onclick = e => { const b = e.target.closest('[data-rn]'); if (b) bizForm(bizList().find(x => x.id === b.dataset.rn)); };
     $('#upd', el).onclick = async () => { const r = await navigator.serviceWorker?.getRegistration(); await r?.update(); toast('If a new version is available it will load after reload'); setTimeout(() => location.reload(), 900); };
-    $('#bk', el).onclick = async () => {
-      const cols = ['products', 'customers', 'suppliers', 'employees', 'invoices', 'returns', 'grns', 'payments', 'expenses', 'adjustments', 'stockMoves', 'attendance', 'meta'];
-      const out = {}; for (const c of cols) out[c] = await S.db.all(c);
-      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(out)], { type: 'application/json' })); a.download = `colombovapes-backup-${today()}.json`; a.click();
-    };
+    $('#bk', el).onclick = () => downloadBackup();
     $('#rs', el).onchange = async e => {
       const file = e.target.files[0]; if (!file) return;
       if (!(await confirmBox('Restore this backup? Existing records with the same ID will be overwritten.', 'Restore'))) return;

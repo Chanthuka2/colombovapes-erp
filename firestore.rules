@@ -7,9 +7,18 @@ service cloud.firestore {
     function hasEmp() { return exists(/databases/$(database)/documents/employees/$(uname())); }
     function active() { return signedIn() && hasEmp() && emp().active != false; }
     function admin() { return active() && emp().role == 'admin'; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    // collections of the second shop are named "<shop>__<name>", so match both forms
+    function adminOnly(c) { return c.matches('(.*__)?(suppliers|grns|expenses|adjustments|attendance|businesses)'); }
+    function cashierMay(c) {
+      return (c.matches('(.*__)?products') && changed().hasOnly(['stock']))
+          || (c.matches('(.*__)?invoices') && changed().hasOnly(['returned']))
+          || c.matches('(.*__)?customers');
+    }
 
     match /employees/{id} {
-      allow read: if signedIn();
+      // admins see everyone; everybody else only sees their own record
+      allow read: if signedIn() && (id == uname() || admin());
       // first ever login: the "admin" user creates its own admin record
       allow create: if signedIn() && id == 'admin' && uname() == 'admin' && !hasEmp();
       allow write: if admin();
@@ -19,7 +28,10 @@ service cloud.firestore {
       allow write: if admin();
     }
     match /{col}/{id} {
-      allow read, write: if active();
+      allow read: if active();
+      allow create: if admin() || (active() && !adminOnly(col));
+      allow update: if admin() || (active() && cashierMay(col));
+      allow delete: if admin();
     }
   }
 }

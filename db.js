@@ -34,6 +34,8 @@ export async function createDB() {
     watch: (col, cb, opts) => raw.watch(P(col), cb, opts),
     get: (col, id) => raw.get(P(col), id),
     all: col => raw.all(P(col)),
+    watchDoc: (col, id, cb, opts) => raw.watchDoc(P(col), id, cb, opts),
+    allOf: (biz, col) => raw.all((biz === 'main' || SHARED.has(col)) ? col : `${biz}__${col}`),
     range: (col, ...a) => raw.range(P(col), ...a),
     where: (col, ...a) => raw.where(P(col), ...a),
     newId: col => raw.newId(P(col)),
@@ -82,6 +84,9 @@ async function firebaseDB() {
       let q = fs.collection(db, col);
       if (opts.since) q = fs.query(q, fs.where('ts', '>=', opts.since));
       return fs.onSnapshot(q, { includeMetadataChanges: !!opts.meta }, s => cb(docs(s), { fromCache: s.metadata.fromCache }), e => { console.error(col, e); cb([], { fromCache: false, error: e }); });
+    },
+    watchDoc(col, id, cb, opts = {}) {
+      return fs.onSnapshot(fs.doc(db, col, id), { includeMetadataChanges: !!opts.meta }, s => cb(s.exists() ? { id: s.id, ...s.data() } : null, { fromCache: s.metadata.fromCache }), e => { console.error(col, e); cb(null, { fromCache: false, error: e }); });
     },
     async get(col, id) { const s = await fs.getDoc(fs.doc(db, col, id)); return s.exists() ? { id: s.id, ...s.data() } : null; },
     async all(col) { return docs(await fs.getDocs(fs.collection(db, col))); },
@@ -149,6 +154,11 @@ function localDB() {
     watch(col, cb, opts = {}) {
       (watchers[col] = watchers[col] || []).push({ cb, since: opts.since });
       setTimeout(() => cb(opts.since ? list(col).filter(d => d.ts >= opts.since) : list(col)), 0);
+      return () => {};
+    },
+    watchDoc(col, id, cb) {
+      (watchers[col] = watchers[col] || []).push({ cb: l => cb(l.find(d => d.id === id) || null, {}) });
+      setTimeout(() => cb(list(col).find(d => d.id === id) || null, {}), 0);
       return () => {};
     },
     async get(col, id) { const d = (store[col] || {})[id]; return d ? { id, ...d } : null; },

@@ -811,6 +811,82 @@ VIEWS.returns = {
   }
 };
 
+// ---------------------------------------------------------------- stock list PDF (never includes cost price)
+function makeStockPDF(shopName, phone, items, { price, qty }) {
+  const W = 595, H = 842, M = 36;
+  const clean = t => String(t ?? '').replace(/[–—]/g, '-').replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[^\x20-\x7e\xa0-\xff]/g, '?');
+  const lit = t => clean(t).replace(/[\\()]/g, '\\$&');
+  const cv = document.createElement('canvas').getContext('2d');
+  const width = (t, size, bold) => { cv.font = `${bold ? 'bold ' : ''}100px Helvetica, Arial`; return cv.measureText(t).width * size / 100; };
+  const fit = (t, size, max) => { t = clean(t); if (width(t, size) <= max) return t; while (t && width(t + '...', size) > max) t = t.slice(0, -1); return t + '...'; };
+  const pages = []; let out, y;
+  const text = (x, t, size, bold, right) => { if (right) x -= width(clean(t), size, bold); out.push(`BT /F${bold ? 2 : 1} ${size} Tf ${x.toFixed(1)} ${y.toFixed(1)} Td (${lit(t)}) Tj ET`); };
+  const rule = (dy, g) => out.push(`${g} G 0.6 w ${M} ${(y + dy).toFixed(1)} m ${W - M} ${(y + dy).toFixed(1)} l S`);
+  const priceX = qty ? W - M - 60 : W - M;
+  const nameMax = (price ? priceX - 80 : W - M - (qty ? 60 : 0)) - M - 30;
+  const head = () => {
+    out = []; pages.push(out); y = H - M - 14;
+    text(M, shopName, 16, true); text(W - M, `Available Stock - ${today()}`, 11, true, true);
+    y -= 15; if (phone) text(M, phone, 9);
+    y -= 22; text(M, '#', 10, true); text(M + 30, 'Item', 10, true);
+    if (price) text(priceX, 'Price (Rs)', 10, true, true);
+    if (qty) text(W - M, 'Qty', 10, true, true);
+    rule(-5, 0); y -= 19;
+  };
+  const groups = {};
+  items.forEach(p => (groups[p.category || 'Other'] = groups[p.category || 'Other'] || []).push(p));
+  head(); let n = 0;
+  Object.keys(groups).sort().forEach(cat => {
+    if (y < M + 50) head();
+    y -= 3; text(M, cat.toUpperCase(), 10, true); rule(-4, 0.5); y -= 17;
+    groups[cat].sort((a, b) => String(a.name).localeCompare(String(b.name))).forEach(p => {
+      if (y < M + 16) head();
+      text(M, String(++n), 9); text(M + 30, fit(p.name, 10, nameMax), 10);
+      if (price) text(priceX, Number(p.retail || 0).toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), 10, false, true);
+      if (qty) text(W - M, String(Number(p.stock)), 10, true, true);
+      rule(-4, 0.87); y -= 15;
+    });
+  });
+  pages.forEach((pg, i) => { out = pg; y = 20; text(W - M, `Page ${i + 1} of ${pages.length}`, 8, false, true); });
+
+  const font = b => `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica${b} /Encoding /WinAnsiEncoding >>`;
+  const objs = ['<< /Type /Catalog /Pages 2 0 R >>', '', font(''), font('-Bold')], kids = [];
+  pages.forEach(pg => {
+    const body = pg.join('\n'), id = objs.length + 1;
+    kids.push(`${id} 0 R`);
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${id + 1} 0 R >>`,
+      `<< /Length ${body.length} >>\nstream\n${body}\nendstream`);
+  });
+  objs[1] = `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${kids.length} >>`;
+  let pdf = '%PDF-1.4\n'; const at = [];
+  objs.forEach((o, i) => { at.push(pdf.length); pdf += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = pdf.length;
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${at.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('')}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+  return new Blob([Uint8Array.from(pdf, c => c.charCodeAt(0))], { type: 'application/pdf' });
+}
+function stockPdfModal() {
+  const items = S.products.filter(p => p.active !== false && num(p.stock) > 0);
+  if (!items.length) return toast('No items in stock', true);
+  const s = shop();
+  const name = `${s.name.replace(/[^A-Za-z0-9]+/g, '-')}-stock-${today()}.pdf`;
+  modal('Stock PDF — ' + esc(s.name), `<p class="muted">${items.length} items in stock. Cost price is not included.</p>
+    <label class="row" style="gap:8px"><input type="checkbox" id="wp" checked> Show selling price</label>
+    <label class="row" style="gap:8px;margin-top:8px"><input type="checkbox" id="wq" checked> Show qty</label>
+    <div class="acts"><button class="btn" id="dl">${ic('download')}Download</button><button class="btn p" id="sh">Share (WhatsApp)</button></div>`, {
+    onMount(m, close) {
+      const file = () => new File([makeStockPDF(s.name, s.phone, items, { price: $('#wp', m).checked, qty: $('#wq', m).checked })], name, { type: 'application/pdf' });
+      const save = f => { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); };
+      $('#dl', m).onclick = () => { save(file()); close(); };
+      $('#sh', m).onclick = async () => {
+        const f = file();
+        if (!navigator.canShare?.({ files: [f] })) { save(f); toast('Sharing is not supported here, PDF downloaded'); return close(); }
+        try { await navigator.share({ files: [f], title: name }); close(); }
+        catch (e) { if (e.name !== 'AbortError') { save(f); toast('Could not share, PDF downloaded'); } }
+      };
+    }
+  });
+}
+
 // ================================================================ STOCK
 VIEWS.stock = {
   title: () => 'Stock',
@@ -818,7 +894,7 @@ VIEWS.stock = {
   html: () => `<div class="row" style="margin-bottom:12px"><div class="search grow" style="min-width:220px">${ic('search')}<input id="q" placeholder="Search…"></div>
     <select id="cat" style="width:180px"><option value="">All categories</option>${cats().map(c => opt(c, c)).join('')}</select>
     <select id="flt" style="width:150px"><option value="in">In stock</option><option value="all">All</option><option value="low">Low stock</option><option value="zero">Out of stock</option></select>
-    <button class="btn" id="csv">${ic('download')}Excel</button><button class="btn" id="pr">${ic('print')}Print</button>
+    <button class="btn p" id="spdf">${ic('download')}Stock PDF</button><button class="btn" id="csv">${ic('download')}Excel</button><button class="btn" id="pr">${ic('print')}Print</button>
     ${isAdmin() ? `<a class="btn p" href="#/grn">${ic('plus')}Add stock (GRN)</a>` : ''}</div>
     <div class="grid g4" id="sts" style="margin-bottom:12px"></div>
     <div class="panel"><div class="tbl-wrap" id="tb"></div></div>`,
@@ -842,6 +918,7 @@ VIEWS.stock = {
     $('#q', el).oninput = debounce(e => { st.q = e.target.value; draw(); });
     $('#cat', el).onchange = e => { st.cat = e.target.value; draw(); };
     $('#flt', el).onchange = e => { st.flt = e.target.value; draw(); };
+    $('#spdf', el).onclick = stockPdfModal;
     $('#csv', el).onclick = () => downloadCSV('stock-' + today(), cols, rows());
     $('#pr', el).onclick = () => { const r = rows(); printTable('Stock', `${st.cat || 'All categories'} · ${today()}`, cols, r, { stock: sum(r, 'stock'), costVal: sum(r, 'costVal'), sellVal: sum(r, 'sellVal') }); };
     $('#tb', el).onclick = e => {
